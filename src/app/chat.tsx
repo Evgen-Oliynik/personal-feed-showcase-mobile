@@ -178,6 +178,8 @@ export default function ChatScreen() {
   const [savedAt, setSavedAt] = useState<string | null>(null);
   /** Set when a question failed for want of a connection, until NetInfo reports one again. */
   const [offlineAt, setOfflineAt] = useState<string | null>(null);
+  /** Set by a rate-limited answer: sending stays blocked for this long, then works again. */
+  const [rateLimit, setRateLimit] = useState<{ retryAfterSec: number } | null>(null);
   const [question, setQuestion] = useState('');
   const [streaming, setStreaming] = useState(false);
   const [topics, setTopics] = useState<string[] | null>(null);
@@ -208,6 +210,13 @@ export default function ChatScreen() {
     });
   }, [offlineAt]);
 
+  // After a rate-limited answer, unblock sending once the server's `Retry-After` has passed.
+  useEffect(() => {
+    if (rateLimit === null) return;
+    const timer = setTimeout(() => setRateLimit(null), rateLimit.retryAfterSec * 1000);
+    return () => clearTimeout(timer);
+  }, [rateLimit]);
+
   // Chat is a tab that stays mounted: re-read the topics on every focus, so a Save on the
   // Topics tab applies to the next question.
   useFocusEffect(
@@ -231,6 +240,7 @@ export default function ChatScreen() {
     !tooLong &&
     !streaming &&
     !offline &&
+    rateLimit === null &&
     turns !== null &&
     topics !== null &&
     !noTopics;
@@ -289,6 +299,7 @@ export default function ChatScreen() {
     patchLast((t) => ({ ...t, status }));
     setStreaming(false);
     if (status === 'offline') setOfflineAt(new Date().toISOString());
+    if (outcome.type === 'rateLimited') setRateLimit({ retryAfterSec: outcome.retryAfterSec });
     saving
       ?.then((at) => {
         if (mounted.current) setSavedAt(at);

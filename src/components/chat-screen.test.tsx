@@ -7,6 +7,7 @@ import { Alert, type AlertButton } from 'react-native';
 
 import ChatScreen from '@/app/chat';
 import { formatLastUpdate } from '@/components/offline-banner';
+import { Colors } from '@/constants/theme';
 import { NetworkError } from '@/lib/api';
 import {
   askChat,
@@ -15,6 +16,7 @@ import {
   type ChatRequest,
   type ChatSource,
   NOT_COVERED,
+  RATE_LIMITED,
   UNAVAILABLE,
 } from '@/lib/chat';
 import { CHAT_KEY, loadChat, type SavedChat } from '@/lib/chat-store';
@@ -509,6 +511,61 @@ describe('Chat screen', () => {
       expect(screen.queryByText(/^Offline\. Last update/)).toBeNull();
       // The turn keeps its offline note.
       expect(screen.getByTestId('answer-offline')).toBeTruthy();
+    });
+  });
+
+  describe('request limit', () => {
+    it('shows the limit message muted and blocks sending for retryAfterSec, then sends again', async () => {
+      await renderChat();
+      const call = await ask('Rust?');
+      await call.finish({ type: 'rateLimited', retryAfterSec: 30 });
+
+      const message = screen.getByTestId('rate-limited');
+      expect(message).toHaveTextContent(RATE_LIMITED);
+      expect(message).toHaveTextContent("You've reached request limit, try later");
+      expect(message).toHaveStyle({ color: Colors.light.textSecondary });
+
+      await fireEvent.changeText(input(), 'Again?');
+      expect(isDisabled()).toBe(true);
+      await fireEvent.press(sendButton());
+      expect(askChat).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        jest.advanceTimersByTime(29_999);
+      });
+      expect(isDisabled()).toBe(true);
+
+      await act(async () => {
+        jest.advanceTimersByTime(1);
+      });
+      expect(isDisabled()).toBe(false);
+      const next = await ask('Again?');
+      expect(askChat).toHaveBeenCalledTimes(2);
+      // The rate-limited turn is never sent as history.
+      expect(next.request.history).toEqual([]);
+    });
+
+    it('saves the rate-limited turn with the conversation but never sends it as history', async () => {
+      await renderChat();
+      const first = await ask('One?');
+      await stream(first, { deltas: ['First answer'] });
+      await first.finish({ type: 'done' });
+      const limited = await ask('Two?');
+      await limited.finish({ type: 'rateLimited', retryAfterSec: 5 });
+
+      expect((await loadChat()).turns).toEqual([
+        { question: 'One?', answer: 'First answer', sources: [], status: 'done' },
+        { question: 'Two?', answer: '', sources: [], status: 'rateLimited' },
+      ]);
+
+      await act(async () => {
+        jest.advanceTimersByTime(5_000);
+      });
+      const third = await ask('Three?');
+      expect(third.request.history).toEqual([
+        { role: 'user', content: 'One?' },
+        { role: 'assistant', content: 'First answer' },
+      ]);
     });
   });
 });
