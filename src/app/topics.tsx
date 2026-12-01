@@ -12,6 +12,7 @@ import { api } from '@/lib/api';
 import { isValidTopicName, loadTopics, MAX_TOPICS, saveTopics } from '@/lib/topics-store';
 
 const INVALID_MESSAGE = 'Use 1–40 letters, digits, spaces or . + # -';
+const FULL_MESSAGE = `You can pick up to ${MAX_TOPICS} topics`;
 const ACCENT = '#3c87f7';
 const ERROR = '#e5484d';
 const SKELETON_CHIP_WIDTHS = [72, 96, 64, 110, 84, 70];
@@ -98,8 +99,11 @@ export default function TopicsScreen() {
   const full = selected.length >= MAX_TOPICS;
 
   function toggle(name: string) {
-    if (selected.includes(name)) setSelection(selected.filter((n) => n !== name));
-    else if (!full) setSelection([...selected, name]);
+    if (selected.includes(name)) {
+      setSelection(selected.filter((n) => n !== name));
+      // A freed slot makes the typed topic addable again.
+      if (inputError === FULL_MESSAGE) setInputError(null);
+    } else if (!full) setSelection([...selected, name]);
   }
 
   function add() {
@@ -108,9 +112,16 @@ export default function TopicsScreen() {
       setInputError(INVALID_MESSAGE);
       return;
     }
+    if (!selected.includes(name)) {
+      // Keep the draft so the typed topic is not lost while the list is full.
+      if (full) {
+        setInputError(FULL_MESSAGE);
+        return;
+      }
+      setSelection([...selected, name]);
+    }
     setInputError(null);
     setDraft('');
-    if (!selected.includes(name) && !full) setSelection([...selected, name]);
   }
 
   async function save() {

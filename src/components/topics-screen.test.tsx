@@ -130,6 +130,48 @@ describe('Topics screen', () => {
     expect(isDisabled('Add')).toBe(false);
   });
 
+  it('keeps the typed topic and says why on return at 10 topics', async () => {
+    const stored = Array.from({ length: MAX_TOPICS }, (_, i) => `topic ${i}`);
+    stored[0] = 'rust';
+    await saveTopics(stored);
+    await renderLoaded();
+    const field = screen.getByLabelText('Custom topic');
+
+    // A name already selected is a no-op, with no error.
+    await fireEvent.changeText(field, 'Rust');
+    await fireEvent(field, 'submitEditing');
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByText('10/10 selected')).toBeTruthy();
+
+    // An invalid name still shows the invalid-name error first.
+    await fireEvent.changeText(field, 'c$harp!');
+    await fireEvent(field, 'submitEditing');
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'Use 1–40 letters, digits, spaces or . + # -',
+    );
+
+    await fireEvent.changeText(field, 'kotlin');
+    expect(screen.queryByRole('alert')).toBeNull();
+    await fireEvent(field, 'submitEditing');
+    expect(screen.getByRole('alert')).toHaveTextContent('You can pick up to 10 topics');
+    expect(screen.getByLabelText('Custom topic').props.value).toBe('kotlin');
+    expect(screen.queryByRole('button', { name: 'Remove kotlin' })).toBeNull();
+    expect(screen.getByText('10/10 selected')).toBeTruthy();
+
+    // Changing the draft clears the error.
+    await fireEvent.changeText(field, 'kotlin ');
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    // So does a deselect, which frees a slot for the kept draft.
+    await fireEvent(field, 'submitEditing');
+    expect(screen.getByRole('alert')).toHaveTextContent('You can pick up to 10 topics');
+    await fireEvent.press(screen.getByRole('button', { name: 'Remove rust' }));
+    expect(screen.queryByRole('alert')).toBeNull();
+    await fireEvent(field, 'submitEditing');
+    expect(screen.getByRole('button', { name: 'Remove kotlin' })).toBeTruthy();
+    expect(screen.getByLabelText('Custom topic').props.value).toBe('');
+  });
+
   it('saves the topics and switches to the Feed tab', async () => {
     await saveTopics(['rust']);
     const router = await renderLoaded();
