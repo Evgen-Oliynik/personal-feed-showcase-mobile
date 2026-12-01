@@ -5,11 +5,11 @@ import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
 import { Spacing } from '@/constants/theme';
 
-export default function HomeScreen() {
+export default function FeedScreen() {
   return (
     <ThemedView style={styles.container}>
       <SafeAreaView style={styles.safeArea}>
-        <ThemedText type="subtitle">Personal Feed</ThemedText>
+        <ThemedText type="subtitle">Feed</ThemedText>
       </SafeAreaView>
     </ThemedView>
   );

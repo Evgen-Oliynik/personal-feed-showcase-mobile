@@ -52,6 +52,10 @@
     "preset": "jest-expo",
     "setupFiles": [
       "./jest.setup.ts"
-    ]
+    ],
+    "moduleNameMapper": {
+      "\\.css$": "<rootDir>/jest.style-mock.js"
+    },
+    "resolver": "react-native-reanimated/jest/resolver"
   }
 }
