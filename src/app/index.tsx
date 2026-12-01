@@ -4,11 +4,13 @@ import { FlatList, Pressable, RefreshControl, StyleSheet, View } from 'react-nat
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { FeedCard, FeedCardSkeleton } from '@/components/feed-card';
+import { OfflineBanner } from '@/components/offline-banner';
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
 import { Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
-import { api, type MediaItem, type MediaType, type TodayFeed } from '@/lib/api';
+import { api, type MediaItem, type MediaType, NetworkError, type TodayFeed } from '@/lib/api';
+import { type CachedFeed, loadFeed, saveFeed } from '@/lib/feed-cache';
 import { loadTopics } from '@/lib/topics-store';
 
 const ACCENT = '#3c87f7';
@@ -23,7 +25,20 @@ const TABS = [
 
 type TabKey = (typeof TABS)[number]['key'];
 
-type FeedState = { status: 'loading' } | { status: 'error' } | { status: 'ready'; feed: TodayFeed };
+type FeedState =
+  | { status: 'loading' }
+  | { status: 'error' }
+  | { status: 'offline' }
+  // `topics` are the ones the feed was loaded for; `offlineSince` marks a cached feed shown
+  // because the network failed (the cache's `savedAt`).
+  | { status: 'ready'; feed: TodayFeed; topics: string[]; offlineSince?: string };
+
+const fromCache = (cached: CachedFeed, offline: boolean): FeedState => ({
+  status: 'ready',
+  feed: cached.feed,
+  topics: cached.topics,
+  offlineSince: offline ? cached.savedAt : undefined,
+});
 
 export default function FeedScreen() {
   const router = useRouter();
@@ -36,35 +51,55 @@ export default function FeedScreen() {
   const topicsKey = useRef<string | null>(null);
   const requestId = useRef(0);
 
-  const fetchFeed = useCallback(async (forTopics: string[], mode: 'initial' | 'refresh') => {
-    const id = ++requestId.current;
-    if (mode === 'initial') setState({ status: 'loading' });
-    else setRefreshing(true);
-    try {
-      const feed = await api.getTodayFeed(forTopics);
-      if (id === requestId.current) setState({ status: 'ready', feed });
-    } catch {
-      // A failed refresh keeps the feed on screen; with nothing to show, the error does.
-      if (id === requestId.current) {
-        setState((prev) => (prev.status === 'ready' ? prev : { status: 'error' }));
+  // `start` (the app's first load) shows `cached` while the request runs, `initial` the skeleton.
+  const fetchFeed = useCallback(
+    async (
+      forTopics: string[],
+      mode: 'start' | 'initial' | 'refresh',
+      cached?: CachedFeed | null,
+    ) => {
+      const id = ++requestId.current;
+      if (mode === 'refresh') setRefreshing(true);
+      else setState(mode === 'start' && cached ? fromCache(cached, false) : { status: 'loading' });
+      try {
+        const feed = await api.getTodayFeed(forTopics);
+        if (id !== requestId.current) return;
+        setState({ status: 'ready', feed, topics: forTopics });
+        await saveFeed(feed, forTopics).catch(() => undefined);
+      } catch (error) {
+        if (id !== requestId.current) return;
+        if (error instanceof NetworkError) {
+          // Offline: the last saved feed, whatever topics it was loaded for, under the banner.
+          const last = await loadFeed();
+          if (id !== requestId.current) return;
+          setState((prev) =>
+            last ? fromCache(last, true) : prev.status === 'ready' ? prev : { status: 'offline' },
+          );
+        } else {
+          // A failed refresh keeps the feed on screen; with nothing to show, the error does.
+          setState((prev) => (prev.status === 'ready' ? prev : { status: 'error' }));
+        }
+      } finally {
+        if (id === requestId.current) setRefreshing(false);
       }
-    } finally {
-      if (id === requestId.current) setRefreshing(false);
-    }
-  }, []);
+    },
+    [],
+  );
 
   // Feed is a tab that stays mounted: re-read the topics on every focus, so a Save on the
   // Topics tab loads the feed for the new topics.
   useFocusEffect(
     useCallback(() => {
       let cancelled = false;
-      loadTopics().then((stored) => {
+      // On app start the cached feed is read alongside the topics, to show it at once.
+      const starting = topicsKey.current === null;
+      Promise.all([loadTopics(), starting ? loadFeed() : null]).then(([stored, cached]) => {
         if (cancelled) return;
         const key = stored.join(',');
         if (key === topicsKey.current) return;
         topicsKey.current = key;
         setTopics(stored);
-        if (stored.length > 0) fetchFeed(stored, 'initial');
+        if (stored.length > 0) fetchFeed(stored, starting ? 'start' : 'initial', cached);
         else requestId.current++;
       });
       return () => {
@@ -94,6 +129,7 @@ export default function FeedScreen() {
   }
 
   const feed = state.status === 'ready' ? state.feed : null;
+  const shownTopics = state.status === 'ready' ? state.topics : (topics ?? []);
   const items: MediaItem[] = feed
     ? tab === 'all'
       ? feed.items
@@ -102,6 +138,9 @@ export default function FeedScreen() {
 
   const header = (
     <View style={styles.header}>
+      {state.status === 'ready' && state.offlineSince && (
+        <OfflineBanner savedAt={state.offlineSince} />
+      )}
       <ThemedText type="subtitle">Today&apos;s feed</ThemedText>
       {feed && (
         <ThemedText type="small" themeColor="textSecondary">
@@ -109,7 +148,7 @@ export default function FeedScreen() {
         </ThemedText>
       )}
       <View style={styles.topics} accessibilityLabel="Active topics">
-        {(topics ?? []).map((name) => (
+        {shownTopics.map((name) => (
           <View key={name} style={[styles.topic, { backgroundColor: theme.backgroundElement }]}>
             <ThemedText type="small">{name}</ThemedText>
           </View>
@@ -140,7 +179,10 @@ export default function FeedScreen() {
   );
 
   let body: ReactElement | null = null;
-  if (state.status === 'loading' || topics === null) {
+  if (topics === null) {
+    // Topics and cache still being read: blank for a moment, so a cache never follows a skeleton.
+    body = <View />;
+  } else if (state.status === 'loading') {
     body = (
       <View style={styles.list} testID="feed-loading">
         {SKELETON_CARDS.map((i) => (
@@ -148,10 +190,12 @@ export default function FeedScreen() {
         ))}
       </View>
     );
-  } else if (state.status === 'error') {
+  } else if (state.status === 'error' || state.status === 'offline') {
     body = (
       <View style={styles.message} accessibilityRole="alert">
-        <ThemedText>Couldn&apos;t load the feed</ThemedText>
+        <ThemedText>
+          {state.status === 'offline' ? "You're offline" : "Couldn't load the feed"}
+        </ThemedText>
         <Pressable
           accessibilityRole="button"
           onPress={() => fetchFeed(topics, 'initial')}

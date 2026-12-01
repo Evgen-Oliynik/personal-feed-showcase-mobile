@@ -6,7 +6,9 @@ import * as WebBrowser from 'expo-web-browser';
 
 import FeedScreen from '@/app/index';
 import TopicsScreen from '@/app/topics';
-import { api, ApiError, type MediaItem, type TodayFeed } from '@/lib/api';
+import { formatLastUpdate, OfflineBanner } from '@/components/offline-banner';
+import { api, ApiError, type MediaItem, NetworkError, type TodayFeed } from '@/lib/api';
+import { loadFeed, saveFeed } from '@/lib/feed-cache';
 import { saveTopics } from '@/lib/topics-store';
 
 jest.mock('expo-web-browser', () => ({
@@ -265,5 +267,101 @@ describe('Feed screen', () => {
     await fireEvent.press(screen.getByRole('button', { name: 'Retry' }));
     expect(await screen.findByTestId('feed-card-1')).toBeTruthy();
     expect(screen.queryByText("Couldn't load the feed")).toBeNull();
+  });
+
+  describe('offline', () => {
+    async function cacheFeed(cached: TodayFeed, topics: string[]) {
+      await saveFeed(cached, topics);
+      return (await loadFeed())!.savedAt;
+    }
+
+    it('saves every successful load with its topics', async () => {
+      getTodayFeed().mockResolvedValueOnce(feed([item(1, 'read')]));
+      await renderFeed();
+      await screen.findByTestId('feed-card-1');
+
+      getTodayFeed().mockResolvedValueOnce(feed([item(2, 'watch')]));
+      await act(async () => {
+        await screen.getByTestId('feed-list').props.refreshControl.props.onRefresh();
+      });
+
+      const cached = await loadFeed();
+      expect(cached?.topics).toEqual(['rust', 'go']);
+      expect(cached?.feed.items.map((i) => i.id)).toEqual([2]);
+    });
+
+    it('shows the cached feed, its topics and the banner on NetworkError', async () => {
+      const savedAt = await cacheFeed(feed([item(7, 'listen')], { date: '2026-11-30' }), [
+        'kotlin',
+      ]);
+      getTodayFeed().mockRejectedValue(new NetworkError());
+      await renderFeed();
+
+      expect(
+        await screen.findByText(`Offline. Last update ${formatLastUpdate(new Date(savedAt))}`),
+      ).toBeTruthy();
+      expect(cardTitles()).toEqual(['listen item 7']);
+      expect(screen.getByText('2026-11-30')).toBeTruthy();
+      expect(within(screen.getByLabelText('Active topics')).getByText('kotlin')).toBeTruthy();
+      expect(screen.queryByText("You're offline")).toBeNull();
+    });
+
+    it('puts the banner text at the top of the list', async () => {
+      const savedAt = new Date(2026, 10, 28, 9, 5).toISOString();
+      await AsyncStorage.setItem(
+        'pfs.feed',
+        JSON.stringify({ feed: feed([item(1, 'read')]), topics: ['rust'], savedAt }),
+      );
+      getTodayFeed().mockRejectedValue(new NetworkError());
+      await renderFeed();
+
+      const banner = await screen.findByText(/^Offline\. Last update/);
+      expect(banner).toHaveTextContent('Offline. Last update Nov 28, 09:05');
+      const header = screen.getByTestId('feed-list').props.ListHeaderComponent;
+      expect(header.props.children[0].type).toBe(OfflineBanner);
+      expect(header.props.children[0].props.savedAt).toBe(savedAt);
+    });
+
+    it('shows the cache at once on start, without the skeleton, while the request runs', async () => {
+      await cacheFeed(feed([item(3, 'read')]), ['rust', 'go']);
+      const pending = deferred<TodayFeed>();
+      getTodayFeed().mockReturnValue(pending.promise);
+      await renderFeed();
+
+      expect(await screen.findByTestId('feed-card-3')).toBeTruthy();
+      expect(screen.queryAllByTestId('feed-card-skeleton')).toHaveLength(0);
+      expect(screen.queryByText(/^Offline/)).toBeNull();
+
+      await act(async () => pending.resolve(feed([item(4, 'watch')])));
+      expect(cardTitles()).toEqual(['watch item 4']);
+    });
+
+    it('removes the banner and replaces the feed after a successful refresh', async () => {
+      await cacheFeed(feed([item(1, 'read')]), ['rust', 'go']);
+      getTodayFeed().mockRejectedValueOnce(new NetworkError());
+      await renderFeed();
+      await screen.findByText(/^Offline\. Last update/);
+
+      getTodayFeed().mockResolvedValueOnce(feed([item(8, 'watch')]));
+      await act(async () => {
+        await screen.getByTestId('feed-list').props.refreshControl.props.onRefresh();
+      });
+
+      expect(screen.queryByText(/^Offline/)).toBeNull();
+      expect(cardTitles()).toEqual(['watch item 8']);
+    });
+
+    it('says "You\'re offline" with Retry when there is no cache', async () => {
+      getTodayFeed().mockRejectedValueOnce(new NetworkError());
+      await renderFeed();
+
+      expect(await screen.findByText("You're offline")).toBeTruthy();
+      expect(screen.queryByText("Couldn't load the feed")).toBeNull();
+
+      getTodayFeed().mockResolvedValueOnce(feed([item(1, 'read')]));
+      await fireEvent.press(screen.getByRole('button', { name: 'Retry' }));
+      expect(await screen.findByTestId('feed-card-1')).toBeTruthy();
+      expect(screen.queryByText("You're offline")).toBeNull();
+    });
   });
 });
