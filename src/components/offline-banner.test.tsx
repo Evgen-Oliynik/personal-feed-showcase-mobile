@@ -31,4 +31,10 @@ describe('OfflineBanner', () => {
     await render(<OfflineBanner savedAt={new Date(2026, 10, 29, 14, 32)} />);
     expect(screen.getByText('Offline. Last update Nov 29, 14:32')).toBeTruthy();
   });
+
+  it("says the update failed for reason 'failed', with the same time format", async () => {
+    await render(<OfflineBanner savedAt={new Date(2026, 10, 29, 14, 32)} reason="failed" />);
+    expect(screen.getByText("Couldn't update. Last update Nov 29, 14:32")).toBeTruthy();
+    expect(screen.queryByText(/^Offline/)).toBeNull();
+  });
 });

@@ -21,13 +21,16 @@ export function formatLastUpdate(savedAt: Date, now: Date = new Date()): string 
 export type OfflineBannerProps = {
   /** When the shown content was saved: a `Date` or an ISO string such as a cache's `savedAt`. */
   savedAt: Date | string;
+  /** Why the shown content is old: no connection (default), or the update request failed. */
+  reason?: 'offline' | 'failed';
 };
 
-export function OfflineBanner({ savedAt }: OfflineBannerProps) {
+export function OfflineBanner({ savedAt, reason = 'offline' }: OfflineBannerProps) {
   return (
     <ThemedView type="backgroundElement" style={styles.banner} accessibilityRole="alert">
       <ThemedText type="small" themeColor="textSecondary" numberOfLines={1}>
-        Offline. Last update {formatLastUpdate(new Date(savedAt))}
+        {reason === 'failed' ? "Couldn't update" : 'Offline'}. Last update{' '}
+        {formatLastUpdate(new Date(savedAt))}
       </ThemedText>
     </ThemedView>
   );

@@ -256,6 +256,7 @@ describe('Feed screen', () => {
 
     expect(cardTitles()).toEqual(['read item 1']);
     expect(screen.queryByText("Couldn't load the feed")).toBeNull();
+    expect(screen.queryByText(/Last update/)).toBeNull();
   });
 
   it('shows an error with Retry when the feed fails to load, and Retry loads it', async () => {
@@ -349,6 +350,48 @@ describe('Feed screen', () => {
 
       expect(screen.queryByText(/^Offline/)).toBeNull();
       expect(cardTitles()).toEqual(['watch item 8']);
+    });
+
+    it('keeps the cache shown at start with "Couldn\'t update" when the request fails', async () => {
+      const savedAt = await cacheFeed(feed([item(3, 'read')], { date: '2026-11-30' }), ['rust']);
+      getTodayFeed().mockRejectedValueOnce(new ApiError(500, 'Internal server error'));
+      await renderFeed();
+
+      expect(
+        await screen.findByText(
+          `Couldn't update. Last update ${formatLastUpdate(new Date(savedAt))}`,
+        ),
+      ).toBeTruthy();
+      expect(cardTitles()).toEqual(['read item 3']);
+      expect(screen.getByText('2026-11-30')).toBeTruthy();
+      expect(screen.queryByText(/^Offline/)).toBeNull();
+      expect(screen.queryByText("Couldn't load the feed")).toBeNull();
+      const header = screen.getByTestId('feed-list').props.ListHeaderComponent;
+      expect(header.props.children[0].type).toBe(OfflineBanner);
+      expect(header.props.children[0].props.savedAt).toBe(savedAt);
+
+      getTodayFeed().mockResolvedValueOnce(feed([item(8, 'watch')]));
+      await act(async () => {
+        await screen.getByTestId('feed-list').props.refreshControl.props.onRefresh();
+      });
+
+      expect(screen.queryByText(/^Couldn't update/)).toBeNull();
+      expect(cardTitles()).toEqual(['watch item 8']);
+    });
+
+    it('switches to the offline banner when a refresh after "Couldn\'t update" hits NetworkError', async () => {
+      await cacheFeed(feed([item(3, 'read')]), ['rust']);
+      getTodayFeed().mockRejectedValueOnce(new ApiError(400, 'Bad request'));
+      await renderFeed();
+      await screen.findByText(/^Couldn't update\. Last update/);
+
+      getTodayFeed().mockRejectedValueOnce(new NetworkError());
+      await act(async () => {
+        await screen.getByTestId('feed-list').props.refreshControl.props.onRefresh();
+      });
+
+      expect(screen.getByText(/^Offline\. Last update/)).toBeTruthy();
+      expect(screen.queryByText(/^Couldn't update/)).toBeNull();
     });
 
     it('says "You\'re offline" with Retry when there is no cache', async () => {

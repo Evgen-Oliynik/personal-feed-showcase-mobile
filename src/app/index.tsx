@@ -29,15 +29,18 @@ type FeedState =
   | { status: 'loading' }
   | { status: 'error' }
   | { status: 'offline' }
-  // `topics` are the ones the feed was loaded for; `offlineSince` marks a cached feed shown
-  // because the network failed (the cache's `savedAt`).
-  | { status: 'ready'; feed: TodayFeed; topics: string[]; offlineSince?: string };
+  // `topics` are the ones the feed was loaded for; `stale` marks a cached feed shown because
+  // the update failed: `offline` (no network) or `failed` (an error answer), with the cache's
+  // `savedAt`.
+  | { status: 'ready'; feed: TodayFeed; topics: string[]; stale?: Stale };
 
-const fromCache = (cached: CachedFeed, offline: boolean): FeedState => ({
+type Stale = { reason: 'offline' | 'failed'; savedAt: string };
+
+const fromCache = (cached: CachedFeed, reason?: Stale['reason']): FeedState => ({
   status: 'ready',
   feed: cached.feed,
   topics: cached.topics,
-  offlineSince: offline ? cached.savedAt : undefined,
+  stale: reason ? { reason, savedAt: cached.savedAt } : undefined,
 });
 
 export default function FeedScreen() {
@@ -60,7 +63,7 @@ export default function FeedScreen() {
     ) => {
       const id = ++requestId.current;
       if (mode === 'refresh') setRefreshing(true);
-      else setState(mode === 'start' && cached ? fromCache(cached, false) : { status: 'loading' });
+      else setState(mode === 'start' && cached ? fromCache(cached) : { status: 'loading' });
       try {
         const feed = await api.getTodayFeed(forTopics);
         if (id !== requestId.current) return;
@@ -73,11 +76,22 @@ export default function FeedScreen() {
           const last = await loadFeed();
           if (id !== requestId.current) return;
           setState((prev) =>
-            last ? fromCache(last, true) : prev.status === 'ready' ? prev : { status: 'offline' },
+            last
+              ? fromCache(last, 'offline')
+              : prev.status === 'ready'
+                ? prev
+                : { status: 'offline' },
           );
         } else {
-          // A failed refresh keeps the feed on screen; with nothing to show, the error does.
-          setState((prev) => (prev.status === 'ready' ? prev : { status: 'error' }));
+          // The cache shown at start stays, marked as not updated; a failed refresh keeps the
+          // feed on screen; with nothing to show, the error does.
+          setState((prev) =>
+            mode === 'start' && cached
+              ? fromCache(cached, 'failed')
+              : prev.status === 'ready'
+                ? prev
+                : { status: 'error' },
+          );
         }
       } finally {
         if (id === requestId.current) setRefreshing(false);
@@ -138,8 +152,8 @@ export default function FeedScreen() {
 
   const header = (
     <View style={styles.header}>
-      {state.status === 'ready' && state.offlineSince && (
-        <OfflineBanner savedAt={state.offlineSince} />
+      {state.status === 'ready' && state.stale && (
+        <OfflineBanner savedAt={state.stale.savedAt} reason={state.stale.reason} />
       )}
       <ThemedText type="subtitle">Today&apos;s feed</ThemedText>
       {feed && (
