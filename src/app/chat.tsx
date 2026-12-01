@@ -61,6 +61,15 @@ function toSaved(turns: Turn[]): SavedTurn[] {
   );
 }
 
+/** Whether NetInfo reports no connection; `false` when it is connected, unknown or fails. */
+async function isDisconnected(): Promise<boolean> {
+  try {
+    return (await NetInfo.fetch()).isConnected === false;
+  } catch {
+    return false;
+  }
+}
+
 function openSource(source: ChatSource) {
   WebBrowser.openBrowserAsync(source.url).catch(() => {
     // Nothing to recover: the browser failed to open and the chat stays as it was.
@@ -288,8 +297,11 @@ export default function ChatScreen() {
         },
       },
     );
-    const status: TurnStatus =
+    let status: TurnStatus =
       outcome.type === 'done' ? 'done' : outcome.type === 'failed' ? 'error' : outcome.type;
+    // `fetch` threw: only a device NetInfo reports as disconnected is offline. Connected (or
+    // unknown) means the backend is unreachable, which is an ordinary failed answer.
+    if (status === 'offline' && !(await isDisconnected())) status = 'error';
     const finished = [...prior, { question: trimmed, answer, sources, status }];
     // An offline turn never reached the server: the saved conversation and its time stay as
     // they were. Saved even if the screen is gone, so the answer survives.

@@ -109,6 +109,11 @@ async function stream(call: Call, events: { sources?: ChatSource[]; deltas?: str
   });
 }
 
+/** Makes the screen's next `NetInfo.fetch()` report the given connection state. */
+function netInfoReports(isConnected: boolean | null) {
+  jest.mocked(NetInfo.fetch).mockResolvedValueOnce({ isConnected } as NetInfoState);
+}
+
 describe('Chat screen', () => {
   beforeEach(async () => {
     await AsyncStorage.clear();
@@ -116,6 +121,7 @@ describe('Chat screen', () => {
     jest.mocked(AsyncStorage.getItem).mockClear();
     jest.mocked(WebBrowser.openBrowserAsync).mockClear();
     jest.mocked(NetInfo.addEventListener).mockClear();
+    jest.mocked(NetInfo.fetch).mockClear();
     mockAskChat();
   });
 
@@ -342,6 +348,7 @@ describe('Chat screen', () => {
       await storeSaved();
       await renderChat();
       const call = await ask('Anything new?');
+      netInfoReports(false);
       await call.finish({ type: 'offline', error: new NetworkError() });
 
       expect(screen.getAllByTestId('question')).toHaveLength(3);
@@ -475,6 +482,7 @@ describe('Chat screen', () => {
       const { savedAt } = await loadChat();
 
       const call = await ask('Go?');
+      netInfoReports(false);
       await call.finish({ type: 'offline', error: new NetworkError() });
 
       expect(screen.getByTestId('answer-offline')).toHaveTextContent("You're offline");
@@ -498,6 +506,7 @@ describe('Chat screen', () => {
     it('re-enables send and drops the banner when the connection returns', async () => {
       await renderChat();
       const call = await ask('Rust?');
+      netInfoReports(false);
       await call.finish({ type: 'offline', error: new NetworkError() });
       await fireEvent.changeText(input(), 'Again?');
       expect(isDisabled()).toBe(true);
@@ -511,6 +520,59 @@ describe('Chat screen', () => {
       expect(screen.queryByText(/^Offline\. Last update/)).toBeNull();
       // The turn keeps its offline note.
       expect(screen.getByTestId('answer-offline')).toBeTruthy();
+    });
+
+    it('re-enables send when the listener reports a connection at once after a real disconnect', async () => {
+      // Like the real module, the listener is called with the current state on subscribe.
+      jest.mocked(NetInfo.addEventListener).mockImplementationOnce((listener) => {
+        listener({ isConnected: true } as NetInfoState);
+        return jest.fn();
+      });
+      await renderChat();
+      const call = await ask('Rust?');
+      netInfoReports(false);
+      await call.finish({ type: 'offline', error: new NetworkError() });
+      await fireEvent.changeText(input(), 'Again?');
+
+      expect(screen.getByTestId('answer-offline')).toHaveTextContent("You're offline");
+      expect(isDisabled()).toBe(false);
+      expect(screen.queryByText(/^Offline\. Last update/)).toBeNull();
+    });
+
+    it.each([
+      ['connected', true],
+      ['unknown', null],
+    ])(
+      'treats a failed fetch while %s as an unavailable backend, not offline',
+      async (_, isConnected) => {
+        await renderChat();
+        const call = await ask('Rust?');
+        netInfoReports(isConnected);
+        await call.finish({ type: 'offline', error: new NetworkError() });
+
+        expect(NetInfo.fetch).toHaveBeenCalledTimes(1);
+        expect(screen.getByRole('alert')).toHaveTextContent(UNAVAILABLE);
+        expect(screen.queryByTestId('answer-offline')).toBeNull();
+        expect(screen.queryByText(/^Offline\. Last update/)).toBeNull();
+        await fireEvent.changeText(input(), 'Again?');
+        expect(isDisabled()).toBe(false);
+      },
+    );
+
+    it('saves an unreachable-backend turn as error and sends it as history', async () => {
+      await renderChat();
+      const call = await ask('Rust?');
+      netInfoReports(true);
+      await call.finish({ type: 'offline', error: new NetworkError() });
+
+      expect((await loadChat()).turns).toEqual([
+        { question: 'Rust?', answer: '', sources: [], status: 'error' },
+      ]);
+      await ask('Again?');
+      expect(calls[1].request.history).toEqual([
+        { role: 'user', content: 'Rust?' },
+        { role: 'assistant', content: UNAVAILABLE },
+      ]);
     });
   });
 
