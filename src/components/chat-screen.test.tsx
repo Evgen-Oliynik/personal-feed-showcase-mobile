@@ -1,9 +1,13 @@
-import { beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
+import NetInfo, { type NetInfoState } from '@react-native-community/netinfo';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { act, fireEvent, renderRouter, screen, within } from 'expo-router/testing-library';
 import * as WebBrowser from 'expo-web-browser';
+import { Alert, type AlertButton } from 'react-native';
 
 import ChatScreen from '@/app/chat';
+import { formatLastUpdate } from '@/components/offline-banner';
+import { NetworkError } from '@/lib/api';
 import {
   askChat,
   type ChatHandlers,
@@ -13,6 +17,7 @@ import {
   NOT_COVERED,
   UNAVAILABLE,
 } from '@/lib/chat';
+import { CHAT_KEY, loadChat, type SavedChat } from '@/lib/chat-store';
 import { saveTopics } from '@/lib/topics-store';
 
 jest.mock('expo-web-browser', () => ({
@@ -78,9 +83,9 @@ function mockAskChat() {
 
 async function renderChat() {
   const result = await renderRouter({ chat: ChatScreen }, { initialUrl: '/chat' });
-  // Let the focus effect's `loadTopics()` settle.
+  // Let the focus effect's `loadTopics()` and the saved conversation's load settle.
   await act(async () => {
-    await jest.mocked(AsyncStorage.getItem).mock.results[0]?.value;
+    await Promise.all(jest.mocked(AsyncStorage.getItem).mock.results.map((r) => r.value));
   });
   return result;
 }
@@ -108,7 +113,12 @@ describe('Chat screen', () => {
     await saveTopics(['rust', 'go']);
     jest.mocked(AsyncStorage.getItem).mockClear();
     jest.mocked(WebBrowser.openBrowserAsync).mockClear();
+    jest.mocked(NetInfo.addEventListener).mockClear();
     mockAskChat();
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
   });
 
   it('sends the question with the stored topics and shows it on the right', async () => {
@@ -278,6 +288,227 @@ describe('Chat screen', () => {
       expect(isDisabled()).toBe(true);
       await fireEvent.press(sendButton());
       expect(askChat).not.toHaveBeenCalled();
+    });
+  });
+  describe('saved conversation', () => {
+    const SAVED: SavedChat = {
+      turns: [
+        { question: 'Old one?', answer: 'Old answer [1].', sources: [SOURCES[0]], status: 'done' },
+        { question: 'Broken?', answer: '', sources: [], status: 'error' },
+      ],
+      savedAt: '2026-12-01T08:30:00.000Z',
+    };
+
+    async function storeSaved() {
+      await AsyncStorage.setItem(CHAT_KEY, JSON.stringify(SAVED));
+      jest.mocked(AsyncStorage.getItem).mockClear();
+    }
+
+    it('saves finished turns with their cited sources after every answer', async () => {
+      await renderChat();
+      const call = await ask('Rust?');
+      await stream(call, { sources: SOURCES, deltas: ['See [2].'] });
+      await call.finish({ type: 'done' });
+
+      const saved = await loadChat();
+      expect(saved.turns).toEqual([
+        { question: 'Rust?', answer: 'See [2].', sources: [SOURCES[1]], status: 'done' },
+      ]);
+      expect(saved.savedAt).toEqual(expect.any(String));
+
+      const next = await ask('Again?');
+      await next.finish({ type: 'failed' });
+      expect((await loadChat()).turns.map((t) => t.status)).toEqual(['done', 'error']);
+    });
+
+    it('restores the saved conversation on start', async () => {
+      await storeSaved();
+      await renderChat();
+
+      expect(screen.queryByTestId('chat-loading')).toBeNull();
+      const questions = screen.getAllByTestId('question');
+      expect(questions.map((q) => within(q).getByText(/\?$/).props.children)).toEqual([
+        'Old one?',
+        'Broken?',
+      ]);
+      expect(screen.getByTestId('answer')).toHaveTextContent('Old answer [1].');
+      expect(within(screen.getByTestId('sources')).getByText('Rust ownership')).toBeTruthy();
+      expect(screen.getByRole('alert')).toHaveTextContent(UNAVAILABLE);
+    });
+
+    it("restores offline, and the banner shows the restored conversation's time", async () => {
+      await storeSaved();
+      await renderChat();
+      const call = await ask('Anything new?');
+      await call.finish({ type: 'offline', error: new NetworkError() });
+
+      expect(screen.getAllByTestId('question')).toHaveLength(3);
+      expect(screen.getByText(/^Offline\. Last update/)).toHaveTextContent(
+        `Offline. Last update ${formatLastUpdate(new Date(SAVED.savedAt as string))}`,
+      );
+      expect(await loadChat()).toEqual(SAVED);
+    });
+
+    it('shows skeleton bubbles while the conversation loads', async () => {
+      let release: () => void = () => {};
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const getItem = jest.mocked(AsyncStorage.getItem);
+      const real = getItem.getMockImplementation();
+      getItem.mockImplementation(async (key: string) => {
+        if (key === CHAT_KEY) await gate;
+        return real ? real(key) : null;
+      });
+      await storeSaved();
+      await renderRouter({ chat: ChatScreen }, { initialUrl: '/chat' });
+
+      expect(screen.getByTestId('chat-loading')).toBeTruthy();
+      expect(
+        screen.queryAllByTestId('skeleton', { includeHiddenElements: true }).length,
+      ).toBeGreaterThan(0);
+      expect(screen.queryByTestId('chat-log')).toBeNull();
+
+      await act(async () => {
+        release();
+        await Promise.all(getItem.mock.results.map((r) => r.value));
+      });
+      expect(screen.queryByTestId('chat-loading')).toBeNull();
+      expect(screen.getAllByTestId('question')).toHaveLength(2);
+      getItem.mockImplementation(real ?? (async () => null));
+    });
+
+    it('sends the restored turns as history', async () => {
+      await storeSaved();
+      await renderChat();
+      const call = await ask('Follow-up?');
+      expect(call.request.history).toEqual([
+        { role: 'user', content: 'Old one?' },
+        { role: 'assistant', content: 'Old answer [1].' },
+        { role: 'user', content: 'Broken?' },
+        { role: 'assistant', content: UNAVAILABLE },
+      ]);
+    });
+
+    it('loads unreadable saved JSON as an empty conversation', async () => {
+      await AsyncStorage.setItem(CHAT_KEY, '{oops');
+      jest.mocked(AsyncStorage.getItem).mockClear();
+      await renderChat();
+      expect(screen.getByTestId('chat-log')).toBeTruthy();
+      expect(screen.queryAllByTestId('question')).toHaveLength(0);
+    });
+  });
+
+  describe('New chat', () => {
+    const newChatButton = () => screen.getByRole('button', { name: 'New chat' });
+    const newChatDisabled = () => newChatButton().props.accessibilityState?.disabled === true;
+
+    /** Presses New chat and answers the confirmation dialog with the button named `choice`. */
+    async function startOver(choice: 'Cancel' | 'New chat') {
+      const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+      await fireEvent.press(newChatButton());
+      expect(alert).toHaveBeenCalledTimes(1);
+      const buttons = alert.mock.calls[0][2] as AlertButton[];
+      await act(async () => {
+        buttons.find((b) => b.text === choice)?.onPress?.();
+      });
+    }
+
+    async function finishedTurn() {
+      const call = await ask('Rust?');
+      await stream(call, { deltas: ['Answer'] });
+      await call.finish({ type: 'done' });
+    }
+
+    it('clears the screen and the saved conversation after confirming', async () => {
+      await renderChat();
+      await finishedTurn();
+      expect((await loadChat()).turns).toHaveLength(1);
+
+      await startOver('New chat');
+      expect(screen.queryAllByTestId('question')).toHaveLength(0);
+      expect(await AsyncStorage.getItem(CHAT_KEY)).toBeNull();
+      // The next question starts without history.
+      const next = await ask('Fresh?');
+      expect(next.request.history).toEqual([]);
+    });
+
+    it('keeps the conversation when the dialog is cancelled', async () => {
+      await renderChat();
+      await finishedTurn();
+
+      await startOver('Cancel');
+      expect(screen.getAllByTestId('question')).toHaveLength(1);
+      expect((await loadChat()).turns).toHaveLength(1);
+    });
+
+    it('is disabled while an answer streams', async () => {
+      await renderChat();
+      expect(newChatDisabled()).toBe(false);
+      const call = await ask('Rust?');
+      expect(newChatDisabled()).toBe(true);
+      const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+      await fireEvent.press(newChatButton());
+      expect(alert).not.toHaveBeenCalled();
+      await call.finish({ type: 'done' });
+      expect(newChatDisabled()).toBe(false);
+    });
+  });
+
+  describe('offline', () => {
+    /** Reports a connection change to the screen's NetInfo listener. */
+    async function connectionChanged(isConnected: boolean) {
+      const listeners = jest.mocked(NetInfo.addEventListener).mock.calls.map((c) => c[0]);
+      expect(listeners.length).toBeGreaterThan(0);
+      await act(async () => {
+        listeners[listeners.length - 1]({ isConnected } as NetInfoState);
+      });
+    }
+
+    it('shows "You\'re offline" and the banner with the saved time, and blocks sending', async () => {
+      await renderChat();
+      const first = await ask('Rust?');
+      await stream(first, { deltas: ['Answer'] });
+      await first.finish({ type: 'done' });
+      const { savedAt } = await loadChat();
+
+      const call = await ask('Go?');
+      await call.finish({ type: 'offline', error: new NetworkError() });
+
+      expect(screen.getByTestId('answer-offline')).toHaveTextContent("You're offline");
+      const banner = screen.getByText(/^Offline\. Last update/);
+      expect(banner).toHaveTextContent(
+        `Offline. Last update ${formatLastUpdate(new Date(savedAt as string))}`,
+      );
+      // The banner sits above the conversation.
+      const json = JSON.stringify(screen.toJSON());
+      expect(json.indexOf('Offline. Last update')).toBeLessThan(json.indexOf('"chat-log"'));
+      // The offline turn is not saved: the stored conversation and its time stay as they were.
+      expect(await loadChat()).toEqual({ turns: expect.any(Array), savedAt });
+      expect((await loadChat()).turns).toHaveLength(1);
+
+      await fireEvent.changeText(input(), 'Again?');
+      expect(isDisabled()).toBe(true);
+      await fireEvent.press(sendButton());
+      expect(askChat).toHaveBeenCalledTimes(2);
+    });
+
+    it('re-enables send and drops the banner when the connection returns', async () => {
+      await renderChat();
+      const call = await ask('Rust?');
+      await call.finish({ type: 'offline', error: new NetworkError() });
+      await fireEvent.changeText(input(), 'Again?');
+      expect(isDisabled()).toBe(true);
+      expect(screen.getByText(/^Offline\. Last update/)).toBeTruthy();
+
+      await connectionChanged(false);
+      expect(isDisabled()).toBe(true);
+
+      await connectionChanged(true);
+      expect(isDisabled()).toBe(false);
+      expect(screen.queryByText(/^Offline\. Last update/)).toBeNull();
+      // The turn keeps its offline note.
+      expect(screen.getByTestId('answer-offline')).toBeTruthy();
     });
   });
 });

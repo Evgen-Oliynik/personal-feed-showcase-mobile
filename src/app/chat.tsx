@@ -1,7 +1,9 @@
+import NetInfo from '@react-native-community/netinfo';
 import { useFocusEffect } from 'expo-router';
 import * as WebBrowser from 'expo-web-browser';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Alert,
   FlatList,
   KeyboardAvoidingView,
   Platform,
@@ -13,6 +15,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { BADGE } from '@/components/feed-card';
+import { OfflineBanner } from '@/components/offline-banner';
 import { Skeleton } from '@/components/skeleton';
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
@@ -27,18 +30,35 @@ import {
   type TurnStatus,
   UNAVAILABLE,
 } from '@/lib/chat';
+import { clearChat, loadChat, saveChat, type SavedTurn } from '@/lib/chat-store';
 import { loadTopics } from '@/lib/topics-store';
 
 const ACCENT = '#3c87f7';
 /** The backend rejects longer questions. */
 const MAX_QUESTION_LENGTH = 500;
 const SKELETON_LINES = ['90%', '75%', '50%'] as const;
+/** Placeholder bubbles while the saved conversation loads: side and width of each. */
+const SKELETON_BUBBLES = [
+  { key: 'q1', side: 'flex-end', width: 160 },
+  { key: 'a1', side: 'flex-start', width: 240 },
+  { key: 'q2', side: 'flex-end', width: 120 },
+  { key: 'a2', side: 'flex-start', width: 200 },
+] as const;
 
 interface Turn {
   question: string;
   answer: string;
   sources: ChatSource[];
   status: TurnStatus;
+}
+
+/** The turns worth keeping: every one that got an answer from the server, sources cut to the cited. */
+function toSaved(turns: Turn[]): SavedTurn[] {
+  return turns.flatMap((t) =>
+    t.status === 'streaming' || t.status === 'offline'
+      ? []
+      : [{ ...t, status: t.status, sources: citedSources(t.answer, t.sources) }],
+  );
 }
 
 function openSource(source: ChatSource) {
@@ -152,7 +172,12 @@ function Answer({ turn }: { turn: Turn }) {
 
 export default function ChatScreen() {
   const theme = useTheme();
-  const [turns, setTurns] = useState<Turn[]>([]);
+  /** `null` until the saved conversation is loaded. */
+  const [turns, setTurns] = useState<Turn[] | null>(null);
+  /** When the conversation was last saved. */
+  const [savedAt, setSavedAt] = useState<string | null>(null);
+  /** Set when a question failed for want of a connection, until NetInfo reports one again. */
+  const [offlineAt, setOfflineAt] = useState<string | null>(null);
   const [question, setQuestion] = useState('');
   const [streaming, setStreaming] = useState(false);
   const [topics, setTopics] = useState<string[] | null>(null);
@@ -165,6 +190,23 @@ export default function ChatScreen() {
       mounted.current = false;
     };
   }, []);
+
+  // Restore the last conversation once: the tab stays mounted, so this runs on app start.
+  useEffect(() => {
+    loadChat().then((saved) => {
+      if (!mounted.current) return;
+      setTurns(saved.turns);
+      setSavedAt(saved.savedAt);
+    });
+  }, []);
+
+  // After an offline failure, wait for a connection to come back before sending again.
+  useEffect(() => {
+    if (offlineAt === null) return;
+    return NetInfo.addEventListener((state) => {
+      if (state.isConnected) setOfflineAt(null);
+    });
+  }, [offlineAt]);
 
   // Chat is a tab that stays mounted: re-read the topics on every focus, so a Save on the
   // Topics tab applies to the next question.
@@ -183,37 +225,77 @@ export default function ChatScreen() {
   const noTopics = topics !== null && topics.length === 0;
   const trimmed = question.trim();
   const tooLong = question.length > MAX_QUESTION_LENGTH;
-  const canSend = trimmed !== '' && !tooLong && !streaming && topics !== null && !noTopics;
+  const offline = offlineAt !== null;
+  const canSend =
+    trimmed !== '' &&
+    !tooLong &&
+    !streaming &&
+    !offline &&
+    turns !== null &&
+    topics !== null &&
+    !noTopics;
+  const canStartOver = turns !== null && !streaming;
 
   const patchLast = (patch: (t: Turn) => Turn) =>
-    setTurns((all) => all.map((t, i) => (i === all.length - 1 ? patch(t) : t)));
+    setTurns((all) => all && all.map((t, i) => (i === all.length - 1 ? patch(t) : t)));
+
+  function confirmNewChat() {
+    Alert.alert('Start a new chat?', 'This clears the current conversation.', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'New chat',
+        style: 'destructive',
+        onPress: () => {
+          setTurns([]);
+          setSavedAt(null);
+          clearChat().catch(() => {
+            // The screen is already clear; the next finished turn overwrites the stored one.
+          });
+        },
+      },
+    ]);
+  }
 
   async function send() {
-    if (!canSend || !topics) return;
-    const history = buildHistory(turns);
+    if (!canSend || !topics || !turns) return;
+    const prior = turns;
+    const history = buildHistory(prior);
+    let answer = '';
+    let sources: ChatSource[] = [];
     setQuestion('');
     setStreaming(true);
-    setTurns((all) => [
-      ...all,
-      { question: trimmed, answer: '', sources: [], status: 'streaming' },
-    ]);
+    setTurns([...prior, { question: trimmed, answer: '', sources: [], status: 'streaming' }]);
     const outcome = await askChat(
       { question: trimmed, topics, history },
       {
-        onSources: (sources) => {
-          if (mounted.current) patchLast((t) => ({ ...t, sources }));
+        onSources: (received) => {
+          sources = received;
+          if (mounted.current) patchLast((t) => ({ ...t, sources: received }));
         },
         onDelta: (text) => {
+          answer += text;
           if (mounted.current) patchLast((t) => ({ ...t, answer: t.answer + text }));
         },
       },
     );
-    // The screen may be gone by the time the answer ends; there is nothing left to update.
-    if (!mounted.current) return;
     const status: TurnStatus =
       outcome.type === 'done' ? 'done' : outcome.type === 'failed' ? 'error' : outcome.type;
+    const finished = [...prior, { question: trimmed, answer, sources, status }];
+    // An offline turn never reached the server: the saved conversation and its time stay as
+    // they were. Saved even if the screen is gone, so the answer survives.
+    const saving = status === 'offline' ? null : saveChat(toSaved(finished));
+    // The screen may be gone by the time the answer ends; there is nothing left to update.
+    if (!mounted.current) return;
     patchLast((t) => ({ ...t, status }));
     setStreaming(false);
+    if (status === 'offline') setOfflineAt(new Date().toISOString());
+    saving
+      ?.then((at) => {
+        if (mounted.current) setSavedAt(at);
+      })
+      .catch(() => {
+        // Not saved: the conversation stays on screen and the next finished turn tries again.
+      });
   }
 
   return (
@@ -223,39 +305,63 @@ export default function ChatScreen() {
           style={styles.container}
           behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
           <View style={styles.header}>
-            <ThemedText type="subtitle">Ask about today&apos;s feed</ThemedText>
+            <ThemedText type="subtitle" style={styles.title}>
+              Ask about today&apos;s feed
+            </ThemedText>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="New chat"
+              accessibilityState={{ disabled: !canStartOver }}
+              disabled={!canStartOver}
+              onPress={confirmNewChat}
+              style={[styles.newChat, !canStartOver && styles.disabled]}>
+              <ThemedText type="smallBold" themeColor="textSecondary">
+                New chat
+              </ThemedText>
+            </Pressable>
           </View>
-          <FlatList
-            ref={list}
-            testID="chat-log"
-            data={turns}
-            keyExtractor={(_, i) => String(i)}
-            contentContainerStyle={styles.log}
-            keyboardShouldPersistTaps="handled"
-            // Keeps the newest message in view as the answer grows.
-            onContentSizeChange={() => list.current?.scrollToEnd({ animated: true })}
-            renderItem={({ item }) => (
-              <View style={styles.turn}>
-                <View
-                  testID="question"
-                  style={[
-                    styles.bubble,
-                    styles.questionBubble,
-                    { backgroundColor: theme.backgroundSelected },
-                  ]}>
-                  <ThemedText>{item.question}</ThemedText>
+          {offline && <OfflineBanner savedAt={savedAt ?? offlineAt} />}
+          {turns === null ? (
+            <View testID="chat-loading" style={styles.log}>
+              {SKELETON_BUBBLES.map((b) => (
+                <View key={b.key} style={{ alignSelf: b.side }}>
+                  <Skeleton width={b.width} height={44} radius={12} />
                 </View>
-                <View
-                  style={[
-                    styles.bubble,
-                    styles.answerBubble,
-                    { backgroundColor: theme.backgroundElement },
-                  ]}>
-                  <Answer turn={item} />
+              ))}
+            </View>
+          ) : (
+            <FlatList
+              ref={list}
+              testID="chat-log"
+              data={turns}
+              keyExtractor={(_, i) => String(i)}
+              contentContainerStyle={styles.log}
+              keyboardShouldPersistTaps="handled"
+              // Keeps the newest message in view as the answer grows.
+              onContentSizeChange={() => list.current?.scrollToEnd({ animated: true })}
+              renderItem={({ item }) => (
+                <View style={styles.turn}>
+                  <View
+                    testID="question"
+                    style={[
+                      styles.bubble,
+                      styles.questionBubble,
+                      { backgroundColor: theme.backgroundSelected },
+                    ]}>
+                    <ThemedText>{item.question}</ThemedText>
+                  </View>
+                  <View
+                    style={[
+                      styles.bubble,
+                      styles.answerBubble,
+                      { backgroundColor: theme.backgroundElement },
+                    ]}>
+                    <Answer turn={item} />
+                  </View>
                 </View>
-              </View>
-            )}
-          />
+              )}
+            />
+          )}
           <View style={[styles.composer, { borderColor: theme.backgroundSelected }]}>
             {noTopics && (
               <ThemedText type="small" themeColor="textSecondary" testID="pick-topics-hint">
@@ -301,8 +407,20 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.two,
     paddingHorizontal: Spacing.three,
     paddingVertical: Spacing.two,
+  },
+  title: {
+    flex: 1,
+  },
+  newChat: {
+    minHeight: 44,
+    minWidth: 44,
+    justifyContent: 'center',
+    paddingHorizontal: Spacing.two,
   },
   log: {
     gap: Spacing.three,
