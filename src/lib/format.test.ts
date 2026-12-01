@@ -37,4 +37,11 @@ describe('relativeDate', () => {
     expect(relativeDate(ago(-2 * 3600), now)).toBe('in 2 hours');
     expect(relativeDate(ago(-24 * 3600), now)).toBe('tomorrow');
   });
+
+  it('counts whole elapsed units, never rounding up to the next one', () => {
+    expect(relativeDate(ago(59.5 * 60), now)).toBe('59 minutes ago');
+    expect(relativeDate(ago(23.5 * 3600), now)).toBe('23 hours ago');
+    expect(relativeDate(ago(6.6 * 24 * 3600), now)).toBe('6 days ago');
+    expect(relativeDate(ago(-59.5 * 60), now)).toBe('in 59 minutes');
+  });
 });

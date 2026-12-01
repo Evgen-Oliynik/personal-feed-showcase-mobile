@@ -24,7 +24,8 @@ export function relativeDate(iso: string, now = Date.now()): string {
   const diffSec = Math.round((new Date(iso).getTime() - now) / 1000);
   for (const [unit, size] of UNITS) {
     if (Math.abs(diffSec) < size) continue;
-    const n = Math.round(Math.abs(diffSec) / size);
+    // Whole elapsed units: 59.5 minutes is "59 minutes", never "60 minutes".
+    const n = Math.floor(Math.abs(diffSec) / size);
     if (n === 1 && unit === 'day') return diffSec < 0 ? 'yesterday' : 'tomorrow';
     const label = n === 1 ? `1 ${unit}` : `${n} ${unit}s`;
     return diffSec < 0 ? `${label} ago` : `in ${label}`;
