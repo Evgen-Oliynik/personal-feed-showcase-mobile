@@ -177,6 +177,29 @@ request fails with `EXPO_PUBLIC_API_URL is not set`. On a **physical device**, `
 the phone itself: use your computer's LAN IP instead, e.g. `http://192.168.1.20:4000`, with
 the phone on the same network.
 
+### Android emulator
+
+- **The API address.** In the emulator, `localhost` is the emulator itself. Use
+  `EXPO_PUBLIC_API_URL=http://10.0.2.2:4000`, the emulator's alias for your computer.
+  `EXPO_PUBLIC_*` values are inlined into the bundle, so after editing `.env` restart with a
+  cleared cache: `npx expo start --android -c`.
+- **Android 17 (API 37) and newer block the local network.** An app needs the
+  `ACCESS_LOCAL_NETWORK` permission to reach a private address such as `10.0.2.2` or a LAN IP.
+  Expo Go declares it but does not hold it by default. Without it, every request fails before
+  it leaves the emulator, and the app shows only "Couldn't load suggestions" and an empty feed.
+  `adb shell` is not restricted this way, so a request from the shell still succeeds. Grant
+  the permission:
+
+  ```bash
+  adb shell pm grant host.exp.exponent android.permission.ACCESS_LOCAL_NETWORK
+  ```
+
+  Grant it again after reinstalling Expo Go or wiping the emulator's data. To avoid the local
+  network altogether, forward the port over loopback instead:
+  `adb reverse tcp:4000 tcp:4000` with `EXPO_PUBLIC_API_URL=http://localhost:4000`.
+- **Keep the chat free.** Start the API with `FAKE_EXTERNALS=1 npm run start:dev`, so the
+  chat answers from a fake model and spends no OpenAI tokens.
+
 ## Scripts
 
 ### Development
