@@ -227,9 +227,10 @@ export default function ChatScreen() {
   }, [rateLimit]);
 
   // Chat is a tab that stays mounted: re-read the topics on every focus, so a Save on the
-  // Topics tab applies to the next question.
+  // Topics tab applies to the next question, and open on the newest message every time.
   useFocusEffect(
     useCallback(() => {
+      list.current?.scrollToEnd({ animated: false });
       let cancelled = false;
       loadTopics().then((stored) => {
         if (!cancelled) setTopics(stored);
@@ -328,21 +329,22 @@ export default function ChatScreen() {
           style={styles.container}
           behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
           <View style={styles.header}>
-            <ThemedText type="subtitle" style={styles.title}>
-              Ask about today&apos;s feed
-            </ThemedText>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="New chat"
-              accessibilityState={{ disabled: !canStartOver }}
-              disabled={!canStartOver}
-              onPress={confirmNewChat}
-              style={[styles.newChat, !canStartOver && styles.disabled]}>
-              <ThemedText type="smallBold" themeColor="textSecondary">
-                New chat
-              </ThemedText>
-            </Pressable>
+            <ThemedText type="subtitle">Ask about today&apos;s feed</ThemedText>
           </View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="New chat"
+            accessibilityState={{ disabled: !canStartOver }}
+            disabled={!canStartOver}
+            onPress={confirmNewChat}
+            style={[
+              styles.newChat,
+              !canStartOver && styles.disabled,
+            ]}>
+            <ThemedText type="smallBold" style={styles.onAccent}>
+              New chat
+            </ThemedText>
+          </Pressable>
           {offline && <OfflineBanner savedAt={savedAt ?? offlineAt} />}
           {turns === null ? (
             <View testID="chat-loading" style={styles.log}>
@@ -360,8 +362,7 @@ export default function ChatScreen() {
               keyExtractor={(_, i) => String(i)}
               contentContainerStyle={styles.log}
               keyboardShouldPersistTaps="handled"
-              // Keeps the newest message in view as the answer grows.
-              onContentSizeChange={() => list.current?.scrollToEnd({ animated: true })}
+              onContentSizeChange={() => list.current?.scrollToEnd({ animated: streaming })}
               renderItem={({ item }) => (
                 <View style={styles.turn}>
                   <View
@@ -430,24 +431,27 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: Spacing.two,
     paddingHorizontal: Spacing.three,
-    paddingVertical: Spacing.two,
-  },
-  title: {
-    flex: 1,
+    paddingTop: Spacing.two,
   },
   newChat: {
+    zIndex: 1,
+    position: 'absolute',
+    right: Spacing.three,
+    top: 60,
     minHeight: 44,
-    minWidth: 44,
+    width: 100,
     justifyContent: 'center',
-    paddingHorizontal: Spacing.two,
+    backgroundColor: ACCENT,
+    borderWidth: 1.5,
+    borderColor: ACCENT,
+    borderRadius: 22,
+    paddingHorizontal: Spacing.three,
   },
   log: {
     gap: Spacing.three,
     padding: Spacing.three,
+    paddingTop: 60,
   },
   turn: {
     gap: Spacing.two,
