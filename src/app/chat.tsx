@@ -440,7 +440,7 @@ const styles = StyleSheet.create({
     right: Spacing.three,
     top: 60,
     minHeight: 44,
-    width: 100,
+    minWidth: 100,
     justifyContent: 'center',
     backgroundColor: ACCENT,
     borderWidth: 1.5,

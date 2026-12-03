@@ -41,8 +41,9 @@
   },
   "scripts": {
     "start": "expo start",
-    "android": "expo start --android",
-    "ios": "expo start --ios",
+    "android": "expo run:android",
+    "ios": "expo run:ios",
+    "build-apk": "npx expo prebuild -p android && cd android && ./gradlew assembleRelease",
     "web": "expo start --web",
     "lint": "expo lint",
     "typecheck": "tsc --noEmit",
